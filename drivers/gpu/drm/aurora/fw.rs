@@ -108,11 +108,11 @@ pub(crate) struct ClassicRenderPipe {
     pub(crate) pool: Option<KBox<crate::vm::ClassicRenderPool>>,
 }
 
-pub(crate) const CLASSIC_RENDER_MAX_PAIRS: usize = 8;
-pub(crate) const CLASSIC_COMP_MAX_PIPES: usize = 16;
+pub(crate) const CLASSIC_RENDER_MAX_PAIRS: usize = 20;
+pub(crate) const CLASSIC_COMP_MAX_PIPES: usize = 32;
 
 struct ClassicRenderPipePool {
-    in_use: u16,
+    in_use: u32,
     next_hint: u32,
     pipes: [Option<KBox<ClassicRenderPipe>>; CLASSIC_RENDER_MAX_PAIRS],
 }
@@ -4103,8 +4103,8 @@ impl Firmware {
         }
     }
 
-    /// Check out a device-lifetime Classic 27.2 Render `(TA, FS)` pipe pair (max 8 active VMs;
-    /// firmware events `0x70..=0x7f` fill bits `16..31` of event word 3).
+    /// Check out a device-lifetime Classic 27.2 Render `(TA, FS)` pipe pair (max 20 active VMs;
+    /// firmware events `0x58..=0x7f` stay disjoint from Compute events `15..=46`).
     /// Always prefers the lowest free `pair_id` so warm device-lifetime PB/UMA pools are reused.
     pub(crate) fn checkout_classic_render_pipe(&self) -> Result<KBox<ClassicRenderPipe>> {
         let mut waited = 0u32;
@@ -4114,8 +4114,8 @@ impl Firmware {
                 let mut chosen: Option<u32> = None;
                 let cap = CLASSIC_RENDER_MAX_PAIRS as u32;
                 for id in 0..cap {
-                    if (pool.in_use & (1u16 << id)) == 0 {
-                        pool.in_use |= 1u16 << id;
+                    if (pool.in_use & (1u32 << id)) == 0 {
+                        pool.in_use |= 1u32 << id;
                         chosen = Some(id);
                         break;
                     }
@@ -4138,8 +4138,8 @@ impl Firmware {
 
         let init_res: Result<KBox<ClassicRenderPipe>> = (|| {
             let is_g15_abi = self.spec.is_classic_g15();
-            let ta_event_id = 0x70 + 2 * pair_id;
-            let fs_event_id = 0x71 + 2 * pair_id;
+            let ta_event_id = 0x58 + 2 * pair_id;
+            let fs_event_id = 0x59 + 2 * pair_id;
             let rgraph = self.alloc_fw_obj_nosync(CL_R_GRAPH_BYTES, true)?;
             let rwork_gva = 0x70_0200_0000 + (pair_id as u64) * (CL_R_WORK_TOTAL_BYTES as u64);
             let rwork = self.alloc_fw_obj_with_lower_nosync(CL_R_WORK_TOTAL_BYTES, rwork_gva)?;
@@ -4224,7 +4224,7 @@ impl Firmware {
 
         if init_res.is_err() {
             let mut pool = self.classic_render_pipes.lock();
-            pool.in_use &= !(1u16 << pair_id);
+            pool.in_use &= !(1u32 << pair_id);
         }
         init_res
     }
@@ -4235,7 +4235,7 @@ impl Firmware {
         if id < CLASSIC_RENDER_MAX_PAIRS {
             let mut pool = self.classic_render_pipes.lock();
             pool.pipes[id] = Some(pipe);
-            pool.in_use &= !(1u16 << id);
+            pool.in_use &= !(1u32 << id);
         }
     }
 
@@ -4379,25 +4379,42 @@ impl Firmware {
         if base != 0 { base + 0x2f000 } else { 0 }
     }
 
-    /// Allocate a Compute (or Classic) QID from `[floor .. 64)` so SKSM Compute QIDs
-    /// never collide with or change engine to Render TA/FS QIDs `[64 .. 128)`.
+    /// Allocate a Compute (or Classic) QID from `[floor .. limit)` so SKSM Compute QIDs
+    /// never collide with Render TA/FS QIDs `[0 .. 32)`. On Classic, waits briefly if
+    /// all 32 device-lifetime compute pipes are transiently held by concurrent multi-device clients.
     pub(crate) fn alloc_qid(&self) -> Result<u32> {
-        let mut g = self.qids.lock();
-        let floor: u32 = if self.spec.is_classic() { 0 } else { 32 };
-        let limit: u32 = if self.spec.is_classic() { CLASSIC_COMP_MAX_PIPES as u32 } else { 64 };
+        let is_classic = self.spec.is_classic();
+        let floor: u32 = if is_classic { 0 } else { 32 };
+        let limit: u32 = if is_classic { CLASSIC_COMP_MAX_PIPES as u32 } else { 64 };
         let span = limit - floor;
-        let start = g.next_comp.clamp(floor, limit - 1);
-        for step in 0..span {
-            let q = floor + ((start - floor + step) % span);
-            let w = (q / 64) as usize;
-            let bit = 1u64 << (q % 64);
-            if (g.bitmap[w] & bit) == 0 {
-                g.bitmap[w] |= bit;
-                g.next_comp = floor + ((q - floor + 1) % span);
-                return Ok(q);
+        let mut waited = 0u32;
+        loop {
+            {
+                let mut g = self.qids.lock();
+                let start = if is_classic {
+                    floor
+                } else {
+                    g.next_comp.clamp(floor, limit - 1)
+                };
+                for step in 0..span {
+                    let q = floor + ((start - floor + step) % span);
+                    let w = (q / 64) as usize;
+                    let bit = 1u64 << (q % 64);
+                    if (g.bitmap[w] & bit) == 0 {
+                        g.bitmap[w] |= bit;
+                        if !is_classic {
+                            g.next_comp = floor + ((q - floor + 1) % span);
+                        }
+                        return Ok(q);
+                    }
+                }
             }
+            if !is_classic || waited >= 250 || !self.is_healthy() {
+                return Err(ENOSPC);
+            }
+            waited += 1;
+            fsleep(Delta::from_millis(2));
         }
-        Err(ENOSPC)
     }
 
     /// Allocate a dedicated SKSM Render `(ta_qid, fs_qid)` pair from `[0 .. 32)`

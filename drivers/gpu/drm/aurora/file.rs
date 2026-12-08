@@ -30,7 +30,7 @@ use crate::vm::Vm;
 
 const MAX_VMS_PER_FILE: usize = 64;
 const MAX_VM_BIND_OPS: usize = 1024;
-const MAX_KICK_SYNCS: usize = 128;
+const MAX_KICK_SYNCS: usize = 4096;
 
 #[pin_data]
 pub(crate) struct AuroraFile {

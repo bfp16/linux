@@ -43,14 +43,16 @@ use crate::ring::{self, DecodedCmd};
 use crate::shim;
 use crate::vm::{Vm, CLASSIC_RENDER_SLOTS, CLASSIC_TILEMAP_BYTES, CLASSIC_TPC_BYTES};
 
-const MAX_IN_SYNCS: usize = 64;
-const MAX_OUT_SYNCS: usize = 64;
+const MAX_IN_SYNCS: usize = 2048;
+const MAX_OUT_SYNCS: usize = 2048;
 const MAX_PKTS_PER_KICK: usize = 32;
 
 const SKSM_COMP_SLOTS: usize = 16;
+const SKSM_COMP_WN_SLOTS: usize = 20;
 const SKSM_COMP_DESC_STRIDE: usize = 0x4000;
 const SKSM_COMP_REC_STRIDE: usize = 0x2000;
 const SKSM_RENDER_SLOTS: usize = 8;
+const SKSM_RENDER_WN_SLOTS: usize = 11;
 const SKSM_RENDER_DESC_STRIDE: usize = 0x8000;
 const SKSM_RENDER_REC_STRIDE: usize = 0x4000;
 const SKSM_STATE_SLOT_STRIDE: usize = 0x18000;
@@ -117,6 +119,7 @@ pub(crate) struct SksmComputeGraph {
     submitted: u64,
     wn_base: usize,
     wn_gen: u32,
+    wn_used: u32,
     m5_installed: bool,
     pinned_vm: Option<Arc<Vm>>,
 }
@@ -377,7 +380,7 @@ impl SksmComputeGraph {
          *  +0x8200 + slot*0x40: per-slot submitted u32 counter (own 64 B cacheline) */
         let scheduler_va = ctx_state.gpu_va;
         let work_head_va = ctx_state.gpu_va + 0x8100;
-        let wn_base = ((qid & 1) as usize) * SKSM_COMP_SLOTS;
+        let wn_base = ((qid & 1) as usize) * SKSM_COMP_WN_SLOTS;
         // SAFETY: `ctx_state` is 48 KiB coherent DMA memory.
         unsafe {
             let cs = core::slice::from_raw_parts_mut(ctx_state.cpu, 0xc000);
@@ -472,6 +475,7 @@ impl SksmComputeGraph {
                 submitted: 0,
                 wn_base,
                 wn_gen: 1,
+                wn_used: 0,
                 m5_installed: false,
                 pinned_vm: None,
             },
@@ -608,6 +612,7 @@ pub(crate) struct SksmRenderGraph {
     submitted: u64,
     wn_base: usize,
     wn_gen: u32,
+    wn_used: u32,
     m5_installed: bool,
     aux_fb_dirty: [bool; SKSM_RENDER_SLOTS],
     pinned_vm: Option<Arc<Vm>>,
@@ -974,13 +979,13 @@ impl SksmRenderGraph {
             /* Initialize ctx_state:
              *  +0x0000: Scheduler (16 KiB)
              *  +0x4000 + wn_idx*0x100: freshly initialized per-slot WorkNode (0xc8 B) on each kick
-             *                          with disjoint wn_idx in [32..56) so Render & Compute work keys
+             *                          with disjoint wn_idx in [40..62) so Render & Compute work keys
              *                          never collide within the same ASID
              *  +0x8100: shared WorkHead
              *  +0x8200 + slot*0x40: per-slot submitted u32 counter (own 64 B cacheline) */
             let scheduler_va = ctx_state.gpu_va;
             let work_head_va = ctx_state.gpu_va + 0x8100;
-            let wn_base = 32 + (((ta_qid >> 1) as usize) % 3) * SKSM_RENDER_SLOTS;
+            let wn_base = 40 + (((ta_qid >> 1) as usize) & 1) * SKSM_RENDER_WN_SLOTS;
             // SAFETY: `ctx_state` is 48 KiB coherent DMA memory.
             unsafe {
                 let cs = core::slice::from_raw_parts_mut(ctx_state.cpu, 0xc000);
@@ -1118,6 +1123,7 @@ impl SksmRenderGraph {
                     submitted: 0,
                     wn_base,
                     wn_gen: 1,
+                    wn_used: 0,
                     m5_installed: false,
                     aux_fb_dirty: [true; SKSM_RENDER_SLOTS],
                     pinned_vm: None,
@@ -1279,6 +1285,8 @@ struct QueueInner {
     last_was_compute: bool,
     last_comp_kick: Option<(u32, u64)>,
     last_fs_kick: Option<(u32, u64)>,
+    pending_render_ts: bool,
+    pending_comp_ts: bool,
     last_sksm_reset_gen: u64,
     last_flush_id: Option<u32>,
     last_render_seq: u64,
@@ -1457,6 +1465,8 @@ impl Queue {
                     last_was_compute: true,
                     last_comp_kick: None,
                     last_fs_kick: None,
+                    pending_render_ts: false,
+                    pending_comp_ts: false,
                     last_sksm_reset_gen: 0,
                     last_flush_id: None,
                     last_render_seq: 0,
@@ -1776,9 +1786,9 @@ impl Queue {
                         )
                     }
                 } else if is_compute {
-                    (&self.stamp_slot, SKSM_COMP_SLOTS)
+                    (&self.stamp_slot, SKSM_COMP_SLOTS.saturating_sub(1).max(1))
                 } else {
-                    (&self.render_stamp_slot, SKSM_RENDER_SLOTS)
+                    (&self.render_stamp_slot, SKSM_RENDER_SLOTS.saturating_sub(1).max(1))
                 };
                 while slot_ref.in_flight() >= cap {
                     if !self.fw.is_healthy() {
@@ -1812,6 +1822,76 @@ impl Queue {
                         }
                     } else {
                         break;
+                    }
+                }
+            }
+
+            /* Host-published timestamp barrier (SKSM): when an earlier render or compute kick
+             * carries host-written retirement timestamps (e.g. query pools or stamped VkEvents)
+             * that have not yet retired, wait for its completion fence BEFORE entering the kick
+             * gate so `TimestampWrite::write_hardirq()` has written and cleaned the timestamp
+             * memory before a dependent compute dispatch (such as a GPU VkEvent poll) reads it. */
+            if !self.spec.is_classic() && is_compute {
+                if g.pending_render_ts {
+                    if self.render_stamp_slot.in_flight() == 0 {
+                        g.pending_render_ts = false;
+                    } else if cmd.compute.prior_render != 0 {
+                        if let Some(rf) = self.render_stamp_slot.latest_pending() {
+                            // SAFETY: `rf.raw()` is a live referenced `struct dma_fence`.
+                            let ret = unsafe {
+                                bindings::dma_fence_wait_timeout(
+                                    rf.raw(),
+                                    true,
+                                    bindings::__msecs_to_jiffies(wait_ms) as isize,
+                                )
+                            };
+                            if ret <= 0 {
+                                if ret == 0 {
+                                    self.fw.log_kick_timeout(
+                                        "ts_render_wait",
+                                        self.qid,
+                                        self.vm.asid,
+                                        self.render_stamp_slot.in_flight() as u32,
+                                        wait_ms,
+                                    );
+                                }
+                                return Err(if ret < 0 { Error::from_errno(ret as i32) } else { ETIMEDOUT });
+                            }
+                        }
+                        if self.render_stamp_slot.in_flight() == 0 {
+                            g.pending_render_ts = false;
+                        }
+                    }
+                }
+                if g.pending_comp_ts {
+                    if self.stamp_slot.in_flight() == 0 {
+                        g.pending_comp_ts = false;
+                    } else if cmd.compute.prior_compute != 0 {
+                        if let Some(cf) = self.stamp_slot.latest_pending() {
+                            // SAFETY: `cf.raw()` is a live referenced `struct dma_fence`.
+                            let ret = unsafe {
+                                bindings::dma_fence_wait_timeout(
+                                    cf.raw(),
+                                    true,
+                                    bindings::__msecs_to_jiffies(wait_ms) as isize,
+                                )
+                            };
+                            if ret <= 0 {
+                                if ret == 0 {
+                                    self.fw.log_kick_timeout(
+                                        "ts_comp_wait",
+                                        self.qid,
+                                        self.vm.asid,
+                                        self.stamp_slot.in_flight() as u32,
+                                        wait_ms,
+                                    );
+                                }
+                                return Err(if ret < 0 { Error::from_errno(ret as i32) } else { ETIMEDOUT });
+                            }
+                        }
+                        if self.stamp_slot.in_flight() == 0 {
+                            g.pending_comp_ts = false;
+                        }
                     }
                 }
             }
@@ -2127,14 +2207,15 @@ impl Queue {
                     let kick_count = sc.submitted as u32;
                     let dslot = (sc.submitted as usize) % SKSM_COMP_SLOTS;
                     let rslot = dslot;
-                    if dslot == 0 && sc.submitted > 0 {
+                    let wn_slot = (sc.submitted as usize) % SKSM_COMP_WN_SLOTS;
+                    if wn_slot == 0 && sc.submitted > 0 {
                         sc.wn_gen = sc.wn_gen.wrapping_add(1).max(1);
                     }
                     sc.submitted = sc.submitted.wrapping_add(1);
-                    let wn_idx = sc.wn_base + dslot;
+                    let wn_idx = sc.wn_base + wn_slot;
                     let wn_word = (sc.wn_gen << 6) | (wn_idx as u32);
                     let wn_off = 0x4000 + wn_idx * 0x100;
-                    let wn_cnt_off = 0x8200 + dslot * 0x40;
+                    let wn_cnt_off = 0x8200 + wn_slot * 0x40;
                     let work_node_va = sc.ctx_state.gpu_va + wn_off as u64;
 
                     let desc_off = dslot * SKSM_COMP_DESC_STRIDE;
@@ -2148,6 +2229,25 @@ impl Queue {
                     let target_stamp = (stamp_val as u32).wrapping_mul(0x100);
                     sc.last_target_stamp = target_stamp;
                     let support_va = sc.support.gpu_va;
+
+                    /* Wait for firmware to finish unlinking a previously used WorkNode before
+                     * zeroing it (prevents racing firmware's WorkHead unlink at deep queues). */
+                    if (sc.wn_used & (1u32 << wn_slot)) != 0 {
+                        for _ in 0..5000 {
+                            // SAFETY: `wn_off + 0x0c` lies inside `ctx_state`.
+                            let comp = unsafe {
+                                shim::flush_inval_range(sc.ctx_state.cpu.add(wn_off), 64);
+                                u32::from_le(core::ptr::read_volatile(
+                                    sc.ctx_state.cpu.add(wn_off + 0x0c).cast::<u32>(),
+                                ))
+                            };
+                            if comp >= 1 || !self.fw.is_healthy() {
+                                break;
+                            }
+                            fsleep(Delta::from_micros(10));
+                        }
+                    }
+                    sc.wn_used |= 1u32 << wn_slot;
 
                     /* Freshly initialize this retired slot's WorkNode (monotonic word, completed=0,
                      * submitted=1) and increment the pool submitted counter. */
@@ -2178,7 +2278,11 @@ impl Queue {
                         usage_gva: sc.usage_gva,
                         usage_fw_va: sc.usage.gpu_va,
                         cdm_base_va: cmd.compute.cdm_ctrl_stream_base,
-                        cdm_end_va: cmd.compute.cdm_ctrl_stream_end,
+                        cdm_end_va: cmd
+                            .compute
+                            .cdm_ctrl_stream_end
+                            .saturating_sub(4)
+                            .max(cmd.compute.cdm_ctrl_stream_base),
                         sampler_heap_va: cmd.compute.sampler_heap,
                         sampler_count: cmd.compute.sampler_count,
                         usc_exec_base: self.usc_exec_base,
@@ -2392,6 +2496,9 @@ impl Queue {
                         }
                     }
                     g.last_comp_kick = Some((self.qid, kick_ts));
+                    if cmd.has_timestamps {
+                        g.pending_comp_ts = true;
+                    }
                     g.last_compute_seq = cmd.seq;
                     g.last_was_compute = true;
                     fence
@@ -2956,15 +3063,35 @@ impl Queue {
                 let _ = self.fw.qid_next_ts(sr.fs_qid);
                 let pass_seq = (kick_ts & 0xff) as u8;
                 let rslot = (ordinal as usize) % SKSM_RENDER_SLOTS;
-                if rslot == 0 && ordinal > 0 {
+                let wn_slot = (ordinal as usize) % SKSM_RENDER_WN_SLOTS;
+                if wn_slot == 0 && ordinal > 0 {
                     sr.wn_gen = sr.wn_gen.wrapping_add(1).max(1);
                 }
                 sr.submitted = sr.submitted.wrapping_add(1);
-                let wn_idx = sr.wn_base + rslot;
+                let wn_idx = sr.wn_base + wn_slot;
                 let wn_word = (sr.wn_gen << 6) | (wn_idx as u32);
                 let wn_off = 0x4000 + wn_idx * 0x100;
-                let wn_cnt_off = 0x8200 + rslot * 0x40;
+                let wn_cnt_off = 0x8200 + wn_slot * 0x40;
                 let kick_record_va = sr.ctx_state.gpu_va + wn_off as u64;
+
+                /* Wait for firmware to finish unlinking a previously used WorkNode before
+                 * zeroing it (both TA and FS increment `completed` to 2). */
+                if (sr.wn_used & (1u32 << wn_slot)) != 0 {
+                    for _ in 0..5000 {
+                        // SAFETY: `wn_off + 0x0c` lies inside `ctx_state`.
+                        let comp = unsafe {
+                            shim::flush_inval_range(sr.ctx_state.cpu.add(wn_off), 64);
+                            u32::from_le(core::ptr::read_volatile(
+                                sr.ctx_state.cpu.add(wn_off + 0x0c).cast::<u32>(),
+                            ))
+                        };
+                        if comp >= 2 || !self.fw.is_healthy() {
+                            break;
+                        }
+                        fsleep(Delta::from_micros(10));
+                    }
+                }
+                sr.wn_used |= 1u32 << wn_slot;
 
                 let desc_off = rslot * SKSM_RENDER_DESC_STRIDE;
                 let ta_desc_fw_va = sr.descriptors.gpu_va + desc_off as u64;
@@ -3552,6 +3679,9 @@ impl Queue {
 
                 let fs_qid_rec = sr.fs_qid;
                 g.last_fs_kick = Some((fs_qid_rec, kick_ts));
+                if cmd.has_timestamps {
+                    g.pending_render_ts = true;
+                }
                 g.last_render_seq = cmd.seq;
                 g.last_was_compute = false;
                 fence
@@ -3741,6 +3871,7 @@ impl PinnedDrop for Queue {
                             shim::dsb_sy();
                             sc.fl_gen = sc.fl_gen.wrapping_add(1).max(1);
                             sc.wn_gen = sc.wn_gen.wrapping_add(1).max(1);
+                            sc.wn_used = 0;
                             sc.needs_reconfig = true;
                             self.fw.return_sksm_comp_graph(sc);
                         } else {
@@ -3849,6 +3980,7 @@ impl PinnedDrop for Queue {
                             sr.pb_token = self.fw.next_pb_token();
                             sr.fl_gen = sr.fl_gen.wrapping_add(1).max(1);
                             sr.wn_gen = sr.wn_gen.wrapping_add(1).max(1);
+                            sr.wn_used = 0;
                             sr.needs_reconfig = true;
                             self.fw.return_sksm_render_graph(slot_id, Some(sr));
                         } else {
