@@ -1570,6 +1570,9 @@ impl Runtime {
                     inner.capture_fault(error);
                 }
             }
+            dev_info!(inner.drm.as_ref(), "M3 s2idle-dbg messages={} drained(log,event,trace,stats)={:?} kind={:?} pstate={:#x}\n",
+                inner.state.event_messages.load(Ordering::Acquire), inner.config.dbg_drained,
+                inner.config.dbg_kind, inner.device.pstate_register().unwrap_or(0xffff_ffff));
             return Service::Idle;
         }
         let busy=self.inner.state.healthy() &&

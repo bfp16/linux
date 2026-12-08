@@ -54,6 +54,9 @@ pub(crate) struct Config {
     io_descriptors: Option<KVec<u8>>,
     _iomaps: KVec<mmu::KernelMapping>,
     pub(crate) completed_events: u64,
+    /// Debug: records consumed per receive channel (fwlog, event, trace, stats) and the last kind.
+    pub(crate) dbg_drained: [u32; 4],
+    pub(crate) dbg_kind: [u32; 4],
     pending_recovery_event: Option<(u32, u32)>,
     pending_recovery_stats: bool,
     last_recovery_gen: Option<u64>,
@@ -82,7 +85,7 @@ impl Config {
             let owners = ExtendedStorage::new(dev, uat, &inputs.power, &inputs.sram_uv, inputs.bases)?;
             let thermal = crate::m3::m3_thermal::Governor::new(dev.as_ref().as_ref(), &contents.pstates)?;
             return Ok(Self { objects: owners.objects, _iomaps: owners.iomaps,
-                profile: firmware.profile(), control_generation: 0, completed_events: 0,
+                profile: firmware.profile(), control_generation: 0, completed_events: 0, dbg_drained: [0; 4], dbg_kind: [0; 4],
                 pending_recovery_event: None, pending_recovery_stats: false, last_recovery_gen: None,
                 io_descriptors: Some(owners.descriptors),
                 pstates: crate::m3::m3_adt_config::PstateWatch::new(contents.pstates), thermal,
@@ -166,7 +169,7 @@ impl Config {
         agx_memory::publish();
         let thermal = crate::m3::m3_thermal::Governor::new(dev.as_ref().as_ref(), &contents.pstates)?;
         Ok(Self { objects, profile: firmware.profile(), control_generation: 0, io_descriptors: None,
-            _iomaps: iomaps, completed_events: 0,
+            _iomaps: iomaps, completed_events: 0, dbg_drained: [0; 4], dbg_kind: [0; 4],
             pending_recovery_event: None, pending_recovery_stats: false, last_recovery_gen: None,
             pstates: crate::m3::m3_adt_config::PstateWatch::new(contents.pstates), thermal,
             freq_table, telemetry: crate::stats_m3::Telemetry::new(true),
@@ -651,6 +654,10 @@ impl Config {
                     let mut record = [0; format::RECEIVE_BYTES];
                     self.objects[state + 1].read(offset, &mut record)?;
                     let kind = u32::from_le_bytes(record[..4].try_into().map_err(|_| EIO)?);
+                    let slot = if channel == storage::FIRMWARE_LOG { 0 } else if channel == storage::EVENT { 1 }
+                        else if channel == storage::TRACE { 2 } else { 3 };
+                    self.dbg_drained[slot] = self.dbg_drained[slot].wrapping_add(1);
+                    self.dbg_kind[slot] = kind;
                     if channel == storage::FIRMWARE_LOG {
                         let slot = u32::from_le_bytes(record[8..12].try_into().map_err(|_| EIO)?);
                         let payload = format::payload_offset(thread, slot).map_err(|_| EIO)?;
