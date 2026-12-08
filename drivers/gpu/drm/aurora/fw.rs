@@ -312,11 +312,34 @@ impl FwPool {
         pte_attrs: u64,
         sync: bool,
     ) -> Result<FwObj> {
+        self.alloc_raw_mode(req_size, pte_attrs, sync, false)
+    }
+
+    pub(crate) fn alloc_raw_wc(
+        self: &Arc<Self>,
+        req_size: usize,
+        pte_attrs: u64,
+        sync: bool,
+    ) -> Result<FwObj> {
+        self.alloc_raw_mode(req_size, pte_attrs, sync, true)
+    }
+
+    fn alloc_raw_mode(
+        self: &Arc<Self>,
+        req_size: usize,
+        pte_attrs: u64,
+        sync: bool,
+        wc: bool,
+    ) -> Result<FwObj> {
         let size = (req_size + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
         if size == 0 {
             return Err(EINVAL);
         }
-        let (cpu, pages, handle) = shim::fw_alloc(self.dev, size).ok_or(ENOMEM)?;
+        let (cpu, pages, handle) = if wc {
+            shim::fw_alloc_wc(self.dev, size).ok_or(ENOMEM)?
+        } else {
+            shim::fw_alloc(self.dev, size).ok_or(ENOMEM)?
+        };
         let dma = pages.first().copied().unwrap_or(0);
         let gpu_va = {
             let mut g = self.inner.lock();
@@ -3048,6 +3071,15 @@ impl Firmware {
         self.pool.alloc(size, pte)
     }
 
+    pub(crate) fn alloc_fw_obj_wc(&self, size: usize, gpu_accessible: bool) -> Result<FwObj> {
+        let pte = if gpu_accessible {
+            PTE_GPU_FW_SHARED_RW
+        } else {
+            PTE_FW_SHARED_RW
+        };
+        self.pool.alloc_raw_wc(size, pte, true)
+    }
+
     pub(crate) fn alloc_fw_obj_nosync(&self, size: usize, gpu_accessible: bool) -> Result<FwObj> {
         let pte = if gpu_accessible {
             PTE_GPU_FW_SHARED_RW
@@ -3222,6 +3254,7 @@ impl Firmware {
                  * M5 `M5SchedulerStateRelease` (0x13) does not. */
                 if !is_m5 && !pol_cpu.is_null() {
                     let tally_off: usize = 0x0e51;
+                    shim::flush_inval_range(pol_cpu.add(tally_off & !63), 128);
                     let p = pol_cpu.add(tally_off);
                     let mut raw = [0u8; 4];
                     core::ptr::copy_nonoverlapping(p, raw.as_mut_ptr(), 4);
@@ -3263,7 +3296,7 @@ impl Firmware {
             let cons = unsafe {
                 u32::from_le(core::ptr::read_volatile(&raw const (*ctrl_st).consumer))
             };
-            if cons == next {
+            if (cons.wrapping_sub(next) & 0xff) < 128 {
                 return true;
             }
             fsleep(Delta::from_micros(50));
@@ -3340,7 +3373,7 @@ impl Firmware {
             let cons = unsafe {
                 u32::from_le(core::ptr::read_volatile(&raw const (*ctrl_st).consumer))
             };
-            if cons == next {
+            if (cons.wrapping_sub(next) & 0xff) < 128 {
                 return true;
             }
             fsleep(Delta::from_micros(50));
@@ -3387,6 +3420,7 @@ impl Firmware {
                 /* `ContextKill` (0x29) asserts GPU power and increments `POWER_ASSERT_TALLY`. */
                 if !pol_cpu.is_null() {
                     let tally_off: usize = if self.spec.is_m5_family() { 0x1c99 } else { 0x0e51 };
+                    shim::flush_inval_range(pol_cpu.add(tally_off & !63), 128);
                     let p = pol_cpu.add(tally_off);
                     let mut raw = [0u8; 4];
                     core::ptr::copy_nonoverlapping(p, raw.as_mut_ptr(), 4);
@@ -3428,7 +3462,7 @@ impl Firmware {
             let cons = unsafe {
                 u32::from_le(core::ptr::read_volatile(&raw const (*ctrl_st).consumer))
             };
-            if cons == next {
+            if (cons.wrapping_sub(next) & 0xff) < 128 {
                 return true;
             }
             fsleep(Delta::from_micros(50));
@@ -4138,8 +4172,13 @@ impl Firmware {
 
         let init_res: Result<KBox<ClassicRenderPipe>> = (|| {
             let is_g15_abi = self.spec.is_classic_g15();
-            let ta_event_id = 0x58 + 2 * pair_id;
-            let fs_event_id = 0x59 + 2 * pair_id;
+            /* Prefer native 0x70..=0x7f events for pair_id 0..8 and spill pair_id 8..20
+             * into 0x58..=0x6f (disjoint from Compute 15..=46). */
+            let (ta_event_id, fs_event_id) = if pair_id < 8 {
+                (0x70 + 2 * pair_id, 0x71 + 2 * pair_id)
+            } else {
+                (0x58 + 2 * (pair_id - 8), 0x59 + 2 * (pair_id - 8))
+            };
             let rgraph = self.alloc_fw_obj_nosync(CL_R_GRAPH_BYTES, true)?;
             let rwork_gva = 0x70_0200_0000 + (pair_id as u64) * (CL_R_WORK_TOTAL_BYTES as u64);
             let rwork = self.alloc_fw_obj_with_lower_nosync(CL_R_WORK_TOTAL_BYTES, rwork_gva)?;

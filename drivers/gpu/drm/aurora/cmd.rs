@@ -2824,7 +2824,7 @@ pub(crate) fn encode_sksm_render_g17p(
     put_u64(fs, 0x2148, a.fs_aux_stamp_va);
     put_u32(fs, 0x2150, a.stamp_val);
     put_u32(fs, 0x2154, a.fs_qid);
-    put_u32(fs, 0x215c, u32::from(a.ordinal == 0 || a.force_fs_notify));
+    put_u32(fs, 0x215c, 1);
     put_u64(fs, 0x2160, (a.fs_kick_ts & 0x00ff_ffff_ffff) | ((a.pass_seq as u64) << 40));
     put_u64(fs, 0x2168, SKSM_FS_CURR_ID as u64);
     put_u32(fs, 0x2170, a.ordinal as u32);

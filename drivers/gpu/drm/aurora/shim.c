@@ -73,6 +73,8 @@ void *aurora_shim_dma_alloc(struct device *dev, size_t size, u64 *dma_out);
 void aurora_shim_dma_free(struct device *dev, size_t size, void *cpu, u64 dma);
 void *aurora_shim_fw_alloc(struct device *dev, size_t size, u64 *pages_out,
 			   size_t max_pages, void **handle_out);
+void *aurora_shim_fw_alloc_wc(struct device *dev, size_t size, u64 *pages_out,
+			      size_t max_pages, void **handle_out);
 void aurora_shim_fw_free(void *handle);
 void *aurora_shim_work_alloc(void (*fn)(void *), void *ctx);
 bool aurora_shim_work_queue(void *work_ctx);
@@ -467,8 +469,9 @@ struct aurora_fw_mem {
 	bool vmapped;
 };
 
-void *aurora_shim_fw_alloc(struct device *dev, size_t size, u64 *pages_out,
-			   size_t max_pages, void **handle_out)
+static void *aurora_shim_fw_alloc_common(struct device *dev, size_t size,
+					 u64 *pages_out, size_t max_pages,
+					 void **handle_out, bool writecombine)
 {
 	size_t nr_pages = PAGE_ALIGN(size) >> PAGE_SHIFT;
 	struct aurora_fw_mem *m;
@@ -491,6 +494,9 @@ void *aurora_shim_fw_alloc(struct device *dev, size_t size, u64 *pages_out,
 		m->pages[i] = alloc_page(GFP_KERNEL | __GFP_ZERO);
 		if (!m->pages[i])
 			goto err_pages;
+		if (writecombine)
+			aurora_shim_flush_inval_range_nodsb(page_address(m->pages[i]),
+							    PAGE_SIZE);
 		if (dev) {
 			m->dmas[i] = dma_map_page(dev, m->pages[i], 0, PAGE_SIZE,
 						  DMA_BIDIRECTIONAL);
@@ -505,8 +511,14 @@ void *aurora_shim_fw_alloc(struct device *dev, size_t size, u64 *pages_out,
 		pages_out[i] = (u64)m->dmas[i];
 		mapped = i + 1;
 	}
+	if (writecombine)
+		aurora_shim_dsb_sy();
 
-	if (nr_pages == 1) {
+	if (writecombine) {
+		m->cpu = vmap(m->pages, nr_pages, VM_MAP,
+			      pgprot_writecombine(PAGE_KERNEL));
+		m->vmapped = true;
+	} else if (nr_pages == 1) {
 		m->cpu = page_address(m->pages[0]);
 		m->vmapped = false;
 	} else {
@@ -531,6 +543,20 @@ err_alloc:
 	kvfree(m->pages);
 	kfree(m);
 	return NULL;
+}
+
+void *aurora_shim_fw_alloc(struct device *dev, size_t size, u64 *pages_out,
+			   size_t max_pages, void **handle_out)
+{
+	return aurora_shim_fw_alloc_common(dev, size, pages_out, max_pages,
+					   handle_out, false);
+}
+
+void *aurora_shim_fw_alloc_wc(struct device *dev, size_t size, u64 *pages_out,
+			      size_t max_pages, void **handle_out)
+{
+	return aurora_shim_fw_alloc_common(dev, size, pages_out, max_pages,
+					   handle_out, true);
 }
 
 void aurora_shim_fw_free(void *handle)

@@ -206,6 +206,7 @@ pub(crate) struct Vm {
     fence_ctx: FenceContexts,
     active_queues: AtomicU32,
     quarantined: AtomicBool,
+    sksm_wn_claims: AtomicU64,
     classic_compute_mapped: AtomicBool,
     classic_render_mapped_pair: AtomicU32,
     #[pin]
@@ -289,6 +290,7 @@ impl Vm {
                 fence_ctx,
                 active_queues: AtomicU32::new(0),
                 quarantined: AtomicBool::new(false),
+                sksm_wn_claims: AtomicU64::new(0),
                 classic_compute_mapped: AtomicBool::new(false),
                 classic_render_mapped_pair: AtomicU32::new(u32::MAX),
                 classic_render_pipe <- new_mutex!(None),
@@ -312,6 +314,29 @@ impl Vm {
     #[inline]
     pub(crate) fn note_queue_attached(&self) {
         self.active_queues.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[inline]
+    pub(crate) fn try_claim_sksm_wn(&self, idx: usize) -> bool {
+        if idx >= 63 {
+            return false;
+        }
+        let bit = 1u64 << idx;
+        (self.sksm_wn_claims.fetch_or(bit, Ordering::AcqRel) & bit) == 0
+    }
+
+    #[inline]
+    pub(crate) fn release_sksm_wn(&self, idx: usize) {
+        if idx < 63 {
+            self.sksm_wn_claims.fetch_and(!(1u64 << idx), Ordering::Release);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn release_sksm_wn_mask(&self, mask: u64) {
+        if mask != 0 {
+            self.sksm_wn_claims.fetch_and(!mask, Ordering::Release);
+        }
     }
 
     /// Detach a queue from this VM. If any queue quarantined this VM because its firmware
@@ -1038,11 +1063,11 @@ impl Vm {
     ) -> Result<KBox<ClassicRenderPool>> {
         let bound_dev: &Device<Bound> = ddev.as_ref().as_ref();
 
-        /* Allocated ONCE per `pair_id` (`0..8`) for the lifetime of `Firmware`, so
-         * `InitBM` runs once per pair (plus once after any GPU recovery) and
+        /* Allocated ONCE per `pair_id` (`0..CLASSIC_RENDER_MAX_PAIRS`) for the lifetime of
+         * `Firmware`, so `InitBM` runs once per pair (plus once after any GPU recovery) and
          * `uma_submitted` remains strictly monotonic across VM churn. */
         let is_g15_abi = spec.is_classic_g15();
-        let param_id = pair_id & 7;
+        let param_id = pair_id;
         let uma_slot = 33 + param_id;
 
         let pb_heap_bo = gem::create_internal_bo(ddev, PB_HEAP_BYTES, false)?;

@@ -247,6 +247,11 @@ impl StampSlot {
         self.inner.lock().next_stamp
     }
 
+    #[inline]
+    pub(crate) fn retired_stamp(&self) -> u64 {
+        self.inner.lock().retired_stamp
+    }
+
     /// Synchronize with hard-IRQ handlers and detach pinned status/progress page pointers before drop.
     pub(crate) fn detach_pages(&self) {
         let mut g = self.inner.lock();

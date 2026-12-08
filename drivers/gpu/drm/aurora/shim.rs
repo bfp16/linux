@@ -79,6 +79,13 @@ extern "C" {
         max_pages: usize,
         handle_out: *mut *mut FwMemHandle,
     ) -> *mut c_void;
+    fn aurora_shim_fw_alloc_wc(
+        dev: *mut bindings::device,
+        size: usize,
+        pages_out: *mut u64,
+        max_pages: usize,
+        handle_out: *mut *mut FwMemHandle,
+    ) -> *mut c_void;
     fn aurora_shim_fw_free(handle: *mut FwMemHandle);
     fn aurora_shim_work_alloc(
         fn_cb: unsafe extern "C" fn(*mut c_void),
@@ -358,6 +365,21 @@ pub(crate) fn fw_alloc(
     dev: *mut bindings::device,
     size: usize,
 ) -> Option<(*mut u8, KVec<u64>, *mut FwMemHandle)> {
+    fw_alloc_inner(dev, size, false)
+}
+
+pub(crate) fn fw_alloc_wc(
+    dev: *mut bindings::device,
+    size: usize,
+) -> Option<(*mut u8, KVec<u64>, *mut FwMemHandle)> {
+    fw_alloc_inner(dev, size, true)
+}
+
+fn fw_alloc_inner(
+    dev: *mut bindings::device,
+    size: usize,
+    wc: bool,
+) -> Option<(*mut u8, KVec<u64>, *mut FwMemHandle)> {
     let nr_pages = (size + crate::chip::PAGE_SIZE - 1) / crate::chip::PAGE_SIZE;
     if nr_pages == 0 {
         return None;
@@ -369,7 +391,11 @@ pub(crate) fn fw_alloc(
     let mut handle = core::ptr::null_mut();
     // SAFETY: `pages` holds `nr_pages` entries and `handle` is a valid stack out-pointer.
     let cpu = unsafe {
-        aurora_shim_fw_alloc(dev, size, pages.as_mut_ptr(), nr_pages, &mut handle)
+        if wc {
+            aurora_shim_fw_alloc_wc(dev, size, pages.as_mut_ptr(), nr_pages, &mut handle)
+        } else {
+            aurora_shim_fw_alloc(dev, size, pages.as_mut_ptr(), nr_pages, &mut handle)
+        }
     };
     if cpu.is_null() || handle.is_null() {
         return None;
