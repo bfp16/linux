@@ -48,10 +48,13 @@ const MAX_OUT_SYNCS: usize = 2048;
 const MAX_PKTS_PER_KICK: usize = 32;
 
 const SKSM_COMP_SLOTS: usize = 16;
+const SKSM_COMP_M5_DESC_SLOTS: usize = 32;
+const SKSM_COMP_REC_SLOTS: usize = 64;
 const SKSM_WN_SLOTS: usize = 63;
 const SKSM_COMP_DESC_STRIDE: usize = 0x4000;
 const SKSM_COMP_REC_STRIDE: usize = 0x2000;
 const SKSM_RENDER_SLOTS: usize = 8;
+const SKSM_RENDER_REC_SLOTS: usize = 32;
 const SKSM_RENDER_DESC_STRIDE: usize = 0x8000;
 const SKSM_RENDER_REC_STRIDE: usize = 0x4000;
 const SKSM_STATE_SLOT_STRIDE: usize = 0x18000;
@@ -114,6 +117,9 @@ pub(crate) struct SksmComputeGraph {
     fl_slot: u32,
     fl_gen: u64,
     item_prod: u32,
+    desc_slots: usize,
+    rec_item_end: [Option<u32>; SKSM_COMP_REC_SLOTS],
+    desc_item_end: [Option<u32>; SKSM_COMP_M5_DESC_SLOTS],
     last_target_stamp: u32,
     submitted: u64,
     wn_next: u32,
@@ -121,6 +127,18 @@ pub(crate) struct SksmComputeGraph {
     wn_stamp: [u64; SKSM_WN_SLOTS],
     m5_installed: bool,
     pinned_vm: Option<Arc<Vm>>,
+}
+
+/// Wrap-safe check whether firmware's item-ring `done` cursor has passed `end`
+/// given the host's current `prod` cursor modulo `SKSM_ITEM_RING_ENTRIES`.
+#[inline]
+fn sksm_item_consumed(prod: u32, done: u32, end: u32) -> bool {
+    let count = SKSM_ITEM_RING_ENTRIES;
+    let p = prod % count;
+    let c = done % count;
+    let unconsumed = (p + count - c) % count;
+    let following = (p + count - (end % count)) % count;
+    unconsumed <= following
 }
 
 /// Reclaim retired SKSM `WorkNode` leases whose completion stamp AND firmware
@@ -342,14 +360,19 @@ impl SksmComputeGraph {
             vm.map_internal_fw_pages(kick_gva, &kick_ring.pages)?;
         }
 
-        let descriptors = fw.alloc_fw_obj_with_lower(SKSM_COMP_SLOTS * SKSM_COMP_DESC_STRIDE, desc_gva)?;
+        let desc_slots = if is_m5 { SKSM_COMP_M5_DESC_SLOTS } else { SKSM_COMP_SLOTS };
+        let descriptors = if is_m5 {
+            fw.alloc_fw_obj_with_lower_wc(desc_slots * SKSM_COMP_DESC_STRIDE, desc_gva)?
+        } else {
+            fw.alloc_fw_obj_with_lower(desc_slots * SKSM_COMP_DESC_STRIDE, desc_gva)?
+        };
         if !is_m5 {
             vm.map_internal_fw_pages(desc_gva, &descriptors.pages)?;
         }
 
         let graph = fw.alloc_fw_obj(0xc000, false)?;
         let support = fw.alloc_fw_obj(if is_m5 { PAGE_SIZE } else { 0xc000 }, false)?;
-        let records = fw.alloc_fw_obj(SKSM_COMP_SLOTS * SKSM_COMP_REC_STRIDE, false)?;
+        let records = fw.alloc_fw_obj(SKSM_COMP_REC_SLOTS * SKSM_COMP_REC_STRIDE, false)?;
         let ctx_state = fw.alloc_fw_obj_wc(0xc000, false)?;
 
         let preempt = fw.alloc_fw_obj_with_lower(0x4000, preempt_gva)?;
@@ -586,6 +609,9 @@ impl SksmComputeGraph {
                 fl_slot,
                 fl_gen: 1,
                 item_prod: 0,
+                desc_slots,
+                rec_item_end: [None; SKSM_COMP_REC_SLOTS],
+                desc_item_end: [None; SKSM_COMP_M5_DESC_SLOTS],
                 last_target_stamp: 0,
                 submitted: 0,
                 wn_next: 0x40,
@@ -631,6 +657,33 @@ impl SksmComputeGraph {
                 self.graph.cpu.add(SKSM_GRAPH_CURSORS_OFF).cast::<u32>(),
             ))
         }
+    }
+
+    /// Wait until firmware's item-ring `done` cursor has retired any previous publication
+    /// referencing `records[rslot]` or `descriptors[dslot]` before overwriting them.
+    fn wait_slot_consumed(&self, dslot: usize, rslot: usize) -> Result {
+        let need_desc = self.desc_item_end[dslot];
+        let need_rec = self.rec_item_end[rslot];
+        if need_desc.is_none() && need_rec.is_none() {
+            return Ok(());
+        }
+        for iter in 0..50_000u32 {
+            let done = self.read_item_done();
+            let ok_d = need_desc.is_none_or(|end| sksm_item_consumed(self.item_prod, done, end));
+            let ok_r = need_rec.is_none_or(|end| sksm_item_consumed(self.item_prod, done, end));
+            if ok_d && ok_r {
+                return Ok(());
+            }
+            if !self.fw.is_healthy() {
+                return Err(EIO);
+            }
+            if iter < 200 {
+                core::hint::spin_loop();
+            } else {
+                fsleep(Delta::from_micros(10));
+            }
+        }
+        Err(ETIMEDOUT)
     }
 
     fn is_drained(&self) -> bool {
@@ -723,6 +776,8 @@ pub(crate) struct SksmRenderGraph {
     rpool_bytes: usize,
     ta_item_prod: u32,
     fs_item_prod: u32,
+    ta_rec_item_end: [Option<u32>; SKSM_RENDER_REC_SLOTS],
+    fs_rec_item_end: [Option<u32>; SKSM_RENDER_REC_SLOTS],
     last_target_stamp: u32,
     submitted: u64,
     wn_next: u32,
@@ -879,7 +934,7 @@ impl SksmRenderGraph {
             let queues = fw.alloc_fw_obj(0x1c000, false)?;
             let ta_support = fw.alloc_fw_obj(PAGE_SIZE, false)?;
             let fs_support = fw.alloc_fw_obj(PAGE_SIZE, false)?;
-            let records = fw.alloc_fw_obj(SKSM_RENDER_SLOTS * SKSM_RENDER_REC_STRIDE, false)?;
+            let records = fw.alloc_fw_obj(SKSM_RENDER_REC_SLOTS * SKSM_RENDER_REC_STRIDE, false)?;
             let ctx_state = fw.alloc_fw_obj_wc(0xc000, false)?;
 
             /* Per-slot deflake + ta_status + fs_status + aux_fb (4 x 0x18000 = 384 KiB) */
@@ -1225,6 +1280,8 @@ impl SksmRenderGraph {
                     rpool_bytes,
                     ta_item_prod: 0,
                     fs_item_prod: 0,
+                    ta_rec_item_end: [None; SKSM_RENDER_REC_SLOTS],
+                    fs_rec_item_end: [None; SKSM_RENDER_REC_SLOTS],
                     last_target_stamp: 0,
                     submitted: 0,
                     wn_next: 0x40,
@@ -1325,6 +1382,33 @@ impl SksmRenderGraph {
                 )),
             )
         }
+    }
+
+    /// Wait until firmware's TA and FS item-ring `done` cursors have retired any previous
+    /// publication referencing `records[rec_slot]` before overwriting it.
+    fn wait_rec_consumed(&self, rec_slot: usize) -> Result {
+        let need_ta = self.ta_rec_item_end[rec_slot];
+        let need_fs = self.fs_rec_item_end[rec_slot];
+        if need_ta.is_none() && need_fs.is_none() {
+            return Ok(());
+        }
+        for iter in 0..50_000u32 {
+            let (d_ta, d_fs) = self.read_pair_done();
+            let ok_ta = need_ta.is_none_or(|end| sksm_item_consumed(self.ta_item_prod, d_ta, end));
+            let ok_fs = need_fs.is_none_or(|end| sksm_item_consumed(self.fs_item_prod, d_fs, end));
+            if ok_ta && ok_fs {
+                return Ok(());
+            }
+            if !self.fw.is_healthy() {
+                return Err(EIO);
+            }
+            if iter < 200 {
+                core::hint::spin_loop();
+            } else {
+                fsleep(Delta::from_micros(10));
+            }
+        }
+        Err(ETIMEDOUT)
     }
 
     fn is_drained(&self) -> bool {
@@ -2311,8 +2395,9 @@ impl Queue {
                     sc.needs_reconfig = false;
                     let (prev_ts, kick_ts) = self.fw.qid_next_ts(self.qid);
                     let kick_count = sc.submitted as u32;
-                    let dslot = (sc.submitted as usize) % SKSM_COMP_SLOTS;
-                    let rslot = dslot;
+                    let dslot = (sc.submitted as usize) % sc.desc_slots;
+                    let rslot = (sc.submitted as usize) % SKSM_COMP_REC_SLOTS;
+                    sc.wait_slot_consumed(dslot, rslot)?;
                     let (wn_word, wn_idx) = alloc_sksm_wn(
                         &self.fw,
                         &self.vm,
@@ -2402,7 +2487,11 @@ impl Queue {
                             cmd::encode_sksm_compute_g17p(dst, &cargs);
                         }
                     }
-                    sc.descriptors.clean_range_nodsb(desc_off, 0x1000);
+                    if is_m5 {
+                        shim::dsb_sy();
+                    } else {
+                        sc.descriptors.clean_range_nodsb(desc_off, 0x1000);
+                    }
 
                     /* Write 0x200-byte KickEntry at kick_ring[kick_ts & 0xff] */
                     let mut comp_deps: [(u32, u64, u64); 1] = [(0, 0, 0)];
@@ -2513,6 +2602,8 @@ impl Queue {
                             sc.append_item(pred_va);
                         }
                         sc.publish_item_prod();
+                        sc.rec_item_end[rslot] = Some(sc.item_prod);
+                        sc.desc_item_end[dslot] = Some(sc.item_prod);
                         self.fw.submit_sksm_work_slot(
                             prio,
                             2,
@@ -2527,6 +2618,8 @@ impl Queue {
                         sc.append_item(cfg_va);
                         sc.append_item(ann_va);
                         sc.publish_item_prod();
+                        sc.rec_item_end[rslot] = Some(sc.item_prod);
+                        sc.desc_item_end[dslot] = Some(sc.item_prod);
                         self.fw.submit_sksm_work_slot(
                             prio,
                             2,
@@ -3150,6 +3243,8 @@ impl Queue {
                 let _ = self.fw.qid_next_ts(sr.fs_qid);
                 let pass_seq = (kick_ts & 0xff) as u8;
                 let rslot = (ordinal as usize) % SKSM_RENDER_SLOTS;
+                let rec_slot = (ordinal as usize) % SKSM_RENDER_REC_SLOTS;
+                sr.wait_rec_consumed(rec_slot)?;
                 let (wn_word, wn_idx) = alloc_sksm_wn(
                     &self.fw,
                     &self.vm,
@@ -3171,7 +3266,7 @@ impl Queue {
                 let fs_desc_fw_va = ta_desc_fw_va + 0x4000;
                 let fs_desc_low_va = ta_desc_low_va + 0x4000;
 
-                let rec_off = rslot * SKSM_RENDER_REC_STRIDE;
+                let rec_off = rec_slot * SKSM_RENDER_REC_STRIDE;
                 let ta_cfg_va = sr.records.gpu_va + rec_off as u64;
                 let fs_cfg_va = sr.records.gpu_va + (rec_off + 0x100) as u64;
                 let ta_ann_va = sr.records.gpu_va + (rec_off + 0x200) as u64;
@@ -3570,6 +3665,8 @@ impl Queue {
                     }
                     sr.append_ta_item(ta_ann_va);
                     sr.publish_ta_item_prod();
+                    sr.ta_rec_item_end[rec_slot] = Some(sr.ta_item_prod);
+                    sr.fs_rec_item_end[rec_slot] = Some(sr.fs_item_prod);
 
                     if held_pwr {
                         self.fw.sksm_release_render_power_hold();
@@ -3680,6 +3777,8 @@ impl Queue {
                         sr.append_ta_item(ta_ann_va);
                         sr.append_fs_item(fs_ann_va);
                         sr.publish_item_prods();
+                        sr.ta_rec_item_end[rec_slot] = Some(sr.ta_item_prod);
+                        sr.fs_rec_item_end[rec_slot] = Some(sr.fs_item_prod);
                         self.fw.submit_sksm_work_pair_m5(
                             prio,
                             sr.fs_qva,
@@ -3927,6 +4026,8 @@ impl PinnedDrop for Queue {
                             }
                             sc.fl_gen = sc.fl_gen.wrapping_add(1).max(1);
                             sc.wn_next = (sc.wn_next.wrapping_add(64) & !63).max(0x40);
+                            sc.rec_item_end = [None; SKSM_COMP_REC_SLOTS];
+                            sc.desc_item_end = [None; SKSM_COMP_M5_DESC_SLOTS];
                             sc.needs_reconfig = true;
                             self.fw.return_sksm_comp_graph(sc);
                         } else {
@@ -4028,6 +4129,8 @@ impl PinnedDrop for Queue {
                             sr.pb_token = self.fw.next_pb_token();
                             sr.fl_gen = sr.fl_gen.wrapping_add(1).max(1);
                             sr.wn_next = (sr.wn_next.wrapping_add(64) & !63).max(0x40);
+                            sr.ta_rec_item_end = [None; SKSM_RENDER_REC_SLOTS];
+                            sr.fs_rec_item_end = [None; SKSM_RENDER_REC_SLOTS];
                             sr.needs_reconfig = true;
                             self.fw.return_sksm_render_graph(slot_id, Some(sr));
                         } else {

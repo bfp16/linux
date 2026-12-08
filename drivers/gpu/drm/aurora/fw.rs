@@ -2382,6 +2382,16 @@ impl Firmware {
             return Err(ENODEV);
         }
         let prod = tx.work_prod[ch] & 0xff;
+        /* Backpressure if the 256-slot outer work ring is nearly full under burst traffic. */
+        for _ in 0..2000u32 {
+            shim::flush_inval_range(st.cast::<u8>(), core::mem::size_of::<FwRingState>());
+            // SAFETY: `st` is a valid device-lifetime `FwRingState`.
+            let cons = unsafe { u32::from_le(core::ptr::read_volatile(&raw const (*st).consumer)) };
+            if ((prod.wrapping_sub(cons)) & 0xff) < 240 || !self.is_healthy() {
+                break;
+            }
+            core::hint::spin_loop();
+        }
         // SAFETY: `prod < 256` inside 256-slot SKSM work ring.
         unsafe {
             let slot = ring.add(prod as usize);
@@ -2615,11 +2625,35 @@ impl Firmware {
         shim::dsb_sy();
     }
 
+    /// Increment the live unaligned `RegionC::POWER_ASSERT_TALLY` (`+0x0e51` G17P / `+0x1c99` M5)
+    /// under `self.sksm_tx`. Must be called for every SKSM DevCtl record except `FreeListRelease`
+    /// (`0x2e`) and `M5SchedulerStateRelease` (`0x13`) so firmware's drained-record counter stays
+    /// in lockstep with host power assertions.
+    ///
+    /// # Safety
+    /// Caller holds `self.sksm_tx`.
+    unsafe fn inc_sksm_power_assert_tally(&self) {
+        let pol_cpu = self.sksm_policy_cpu.load(Ordering::Acquire) as usize as *mut u8;
+        if pol_cpu.is_null() {
+            return;
+        }
+        let tally_off: usize = if self.spec.is_m5_family() { 0x1c99 } else { 0x0e51 };
+        // SAFETY: `pol_cpu` covers 0x4000 bytes (`tally_off + 4 <= 0x4000`); serialized by `sksm_tx`.
+        unsafe {
+            shim::flush_inval_range(pol_cpu.add(tally_off & !63), 128);
+            let p = pol_cpu.add(tally_off);
+            let mut raw = [0u8; 4];
+            core::ptr::copy_nonoverlapping(p, raw.as_mut_ptr(), 4);
+            let nv = u32::from_le_bytes(raw).wrapping_add(1).to_le_bytes();
+            core::ptr::copy_nonoverlapping(nv.as_ptr(), p, 4);
+            shim::clean_range(pol_cpu.add(tally_off & !63), 128);
+        }
+    }
+
     /// Hold (`hold=true`) or release (`hold=false`) G17P core power via Primary DevCtl
     /// `IdlePowerOff(0/1)` + `RegionC::POWER_ASSERT_TALLY` (`+0x0e51` G17P / `+0x1c99` M5).
     pub(crate) fn sksm_devctl_power_hold(&self, hold: bool) -> Result {
         let rtk = self.rtk_pri.load(Ordering::Acquire) as *mut bindings::apple_rtkit;
-        let pol_cpu = self.sksm_policy_cpu.load(Ordering::Acquire) as usize as *mut u8;
         if rtk.is_null() {
             return Err(ENODEV);
         }
@@ -2642,15 +2676,8 @@ impl Firmware {
                 core::ptr::write_volatile(&raw mut (*rec).arg0, u32::from(!hold).to_le());
                 shim::clean_range(rec.cast::<u8>(), core::mem::size_of::<FwDevctlRec>());
 
-                if hold && !pol_cpu.is_null() {
-                    let tally_off: usize = if self.spec.is_m5_family() { 0x1c99 } else { 0x0e51 };
-                    let p = pol_cpu.add(tally_off);
-                    let mut raw = [0u8; 4];
-                    core::ptr::copy_nonoverlapping(p, raw.as_mut_ptr(), 4);
-                    let nv = u32::from_le_bytes(raw).wrapping_add(1).to_le_bytes();
-                    core::ptr::copy_nonoverlapping(nv.as_ptr(), p, 4);
-                    shim::clean_range(pol_cpu.add(tally_off & !63), 128);
-                }
+                /* Both `IdlePowerOff(0)` AND `IdlePowerOff(1)` count toward `POWER_ASSERT_TALLY`. */
+                self.inc_sksm_power_assert_tally();
                 shim::dsb_sy();
 
                 let n = (prod + 1) & 0xff;
@@ -2692,7 +2719,10 @@ impl Firmware {
                 } else {
                     0
                 };
-                if cons == next && comp == next && (pwr & 0xf) != 0 {
+                if (cons.wrapping_sub(next) & 0xff) < 128
+                    && (comp.wrapping_sub(next) & 0xff) < 128
+                    && (pwr & 0xf) != 0
+                {
                     return Ok(());
                 }
                 fsleep(Delta::from_micros(500));
@@ -3089,6 +3119,16 @@ impl Firmware {
         self.pool.alloc_nosync(size, pte)
     }
 
+    /// Allocate a WriteCombined firmware object mapped in TTB1 AND at `lower_gva` in context-0 TTB0
+    /// (used for M5 compute descriptors to prevent dirty-line writebacks over firmware's `+0xfac` accounting).
+    pub(crate) fn alloc_fw_obj_with_lower_wc(&self, size: usize, lower_gva: u64) -> Result<FwObj> {
+        let obj = self.pool.alloc_raw_wc(size, PTE_GPU_FW_SHARED_RW, false)?;
+        self.uat
+            .map_lower_fw_pages(lower_gva, &obj.pages, PTE_GPU_FW_SHARED_RW)?;
+        self.uat.sync_and_mirror();
+        Ok(obj)
+    }
+
     /// Allocate a firmware object mapped in TTB1 AND at `lower_gva` in context-0 TTB0
     /// so the GPU command processor can fetch register lists directly.
     pub(crate) fn alloc_fw_obj_with_lower(&self, size: usize, lower_gva: u64) -> Result<FwObj> {
@@ -3114,7 +3154,6 @@ impl Firmware {
             return;
         }
         let rtk = self.rtk_pri.load(Ordering::Acquire) as *mut bindings::apple_rtkit;
-        let pol_cpu = self.sksm_policy_cpu.load(Ordering::Acquire) as usize as *mut u8;
         if rtk.is_null() {
             return;
         }
@@ -3161,15 +3200,7 @@ impl Firmware {
                     shim::clean_range(rec, core::mem::size_of::<FwDevctlRec>());
 
                     /* `TvbGrowReply` (0x08) counts toward `POWER_ASSERT_TALLY`. */
-                    if !pol_cpu.is_null() {
-                        let tally_off: usize = if self.spec.is_m5_family() { 0x1c99 } else { 0x0e51 };
-                        let p = pol_cpu.add(tally_off);
-                        let mut raw = [0u8; 4];
-                        core::ptr::copy_nonoverlapping(p, raw.as_mut_ptr(), 4);
-                        let nv = u32::from_le_bytes(raw).wrapping_add(1).to_le_bytes();
-                        core::ptr::copy_nonoverlapping(nv.as_ptr(), p, 4);
-                        shim::clean_range(pol_cpu.add(tally_off & !63), 128);
-                    }
+                    self.inc_sksm_power_assert_tally();
                     shim::dsb_sy();
 
                     let next = (prod + 1) & 0xff;
@@ -3201,7 +3232,6 @@ impl Firmware {
             return false;
         }
         let rtk = self.rtk_pri.load(Ordering::Acquire) as *mut bindings::apple_rtkit;
-        let pol_cpu = self.sksm_policy_cpu.load(Ordering::Acquire) as usize as *mut u8;
         if rtk.is_null() {
             return false;
         }
@@ -3252,15 +3282,8 @@ impl Firmware {
 
                 /* G17P `SchedulerStateRelease` (0x14) counts toward `POWER_ASSERT_TALLY`;
                  * M5 `M5SchedulerStateRelease` (0x13) does not. */
-                if !is_m5 && !pol_cpu.is_null() {
-                    let tally_off: usize = 0x0e51;
-                    shim::flush_inval_range(pol_cpu.add(tally_off & !63), 128);
-                    let p = pol_cpu.add(tally_off);
-                    let mut raw = [0u8; 4];
-                    core::ptr::copy_nonoverlapping(p, raw.as_mut_ptr(), 4);
-                    let nv = u32::from_le_bytes(raw).wrapping_add(1).to_le_bytes();
-                    core::ptr::copy_nonoverlapping(nv.as_ptr(), p, 4);
-                    shim::clean_range(pol_cpu.add(tally_off & !63), 128);
+                if !is_m5 {
+                    self.inc_sksm_power_assert_tally();
                 }
                 shim::dsb_sy();
 
@@ -3388,7 +3411,6 @@ impl Firmware {
             return false;
         }
         let rtk = self.rtk_pri.load(Ordering::Acquire) as *mut bindings::apple_rtkit;
-        let pol_cpu = self.sksm_policy_cpu.load(Ordering::Acquire) as usize as *mut u8;
         if rtk.is_null() {
             return false;
         }
@@ -3418,16 +3440,7 @@ impl Firmware {
                 shim::clean_range(rec, core::mem::size_of::<FwDevctlRec>());
 
                 /* `ContextKill` (0x29) asserts GPU power and increments `POWER_ASSERT_TALLY`. */
-                if !pol_cpu.is_null() {
-                    let tally_off: usize = if self.spec.is_m5_family() { 0x1c99 } else { 0x0e51 };
-                    shim::flush_inval_range(pol_cpu.add(tally_off & !63), 128);
-                    let p = pol_cpu.add(tally_off);
-                    let mut raw = [0u8; 4];
-                    core::ptr::copy_nonoverlapping(p, raw.as_mut_ptr(), 4);
-                    let nv = u32::from_le_bytes(raw).wrapping_add(1).to_le_bytes();
-                    core::ptr::copy_nonoverlapping(nv.as_ptr(), p, 4);
-                    shim::clean_range(pol_cpu.add(tally_off & !63), 128);
-                }
+                self.inc_sksm_power_assert_tally();
                 shim::dsb_sy();
 
                 let n = (prod + 1) & 0xff;
